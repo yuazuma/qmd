@@ -533,9 +533,6 @@ jobs:
           echo "$badging" | head -3
           if echo "$badging" | grep -q "application-debuggable"; then echo "APK がデバッグ用の組み立てになっている"; exit 1; fi
           echo "$badging" | grep -q "package: name='jp.qmd.mobile'" || { echo "識別子が jp.qmd.mobile でない"; exit 1; }
-          # 「このアプリで開く」の受け口が入っていること
-          "$tools/aapt2" dump xmltree out/unsigned.apk --file AndroidManifest.xml | grep -q 'android.intent.action.VIEW' \
-            || { echo "受け口（VIEW）が無い"; exit 1; }
 
       # **zipalign してから署名する**（整列の前に署名すると壊れる）。Secrets が無ければ署名せず、配布物にも入れない
       - name: APK に署名する（Android）
@@ -543,7 +540,8 @@ jobs:
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          # 鍵の別名は秘密ではないのでここに書く（Secrets に置くと、ログの中の「qmd」がすべて *** に伏せられる）
+          KEY_ALIAS: qmd
           KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -eu

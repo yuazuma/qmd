@@ -10,8 +10,9 @@
     - 登録する Secrets（release.yml の「APK に署名する」が読む）:
         ANDROID_KEYSTORE_BASE64    keystore を Base64 にしたもの
         ANDROID_KEYSTORE_PASSWORD  keystore の合言葉（ここで乱数から作る）
-        ANDROID_KEY_ALIAS          鍵の別名（qmd）
         ANDROID_KEY_PASSWORD       鍵の合言葉（keystore と同じ）
+      鍵の別名（qmd）は Secrets に置かない（秘密ではなく、置くとログの中の「qmd」がすべて *** に伏せられる）。
+      release.yml の「APK に署名する」に書いてあるので、変えるときは両方を変える
     - 鍵は手元に残さない（-BackupTo を渡したときだけ、そこへ写しを置く）。合言葉と鍵は画面に出さない
 
     **Android は、前の版と同じ鍵で署名した APK しか上書きで入れられない。** -Force で作り直すと、入れている人は
@@ -41,7 +42,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $alias = 'qmd'
-$secrets = @('ANDROID_KEYSTORE_BASE64', 'ANDROID_KEYSTORE_PASSWORD', 'ANDROID_KEY_ALIAS', 'ANDROID_KEY_PASSWORD')
+$secrets = @('ANDROID_KEYSTORE_BASE64', 'ANDROID_KEYSTORE_PASSWORD', 'ANDROID_KEY_PASSWORD')
 
 function Fail([string]$message) {
     Write-Host "失敗: $message" -ForegroundColor Red
@@ -92,7 +93,6 @@ try {
     $values = @{
         'ANDROID_KEYSTORE_BASE64'   = $base64
         'ANDROID_KEYSTORE_PASSWORD' = $password
-        'ANDROID_KEY_ALIAS'         = $alias
         'ANDROID_KEY_PASSWORD'      = $password
     }
     foreach ($name in $secrets) {

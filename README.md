@@ -56,7 +56,7 @@ powershell -ExecutionPolicy Bypass -File tools\new-signing-cert.ps1
 
 ### Android の署名の鍵
 
-Android の APK には qmd 用の鍵（CN=qmd）で署名します。鍵は手元で作り、Secrets（`ANDROID_KEYSTORE_BASE64`・`ANDROID_KEYSTORE_PASSWORD`・`ANDROID_KEY_ALIAS`・`ANDROID_KEY_PASSWORD`）に登録します。**登録済みなら何もしません。** keytool（JDK）が要ります。
+Android の APK には qmd 用の鍵（CN=qmd）で署名します。鍵は手元で作り、Secrets（`ANDROID_KEYSTORE_BASE64`・`ANDROID_KEYSTORE_PASSWORD`・`ANDROID_KEY_PASSWORD`）に登録します（鍵の別名 `qmd` は秘密ではないので release.yml に書いてあります）。**登録済みなら何もしません。** keytool（JDK）が要ります。
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools\new-android-keystore.ps1
