@@ -1,0 +1,364 @@
+# 配布物を組む。**手で動かす。** ソースのリポジトリの in-house/（社内配布用の一式。名前と版数を書き込み済み）を
+# 読み取りだけの deploy key で取り出し、3 OS で dist プロファイル（lto = fat）で組み、包んで、入れて・起動して・消せるかを
+# 確かめ、成果物（artifact）に置く。**引数 publish を true にしたときだけ Release を作る。**
+#
+#   gh workflow run release.yml -R yuazuma/qmd -f ref=<コミット> -f publish=true
+#
+#   Windows x86_64:        Inno Setup のインストーラ（packaging/windows/qmd/build-qmd.ps1）
+#   macOS aarch64:         .dmg（packaging/macos/build-dmg.sh）と実行ファイル単体
+#   Linux x86_64:          .deb・AppImage（packaging/linux/）と実行ファイル単体
+#
+# 版数は一式に書き込まれた表示の版数（core/src/lib.rs の DISPLAY_VERSION の既定値。例 0.3.5.1-q）。
+# Release のタグは v<版数>。同じタグの Release があれば作らない。タグはこのリポジトリのコミットに打つ
+#
+# **CPU の種類は --target で決める**（組む機械の種類に任せない）。Windows は build-qmd.ps1 が組む（ランナーと同じ x86_64）
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "組むソースのリポジトリのコミット（ブランチ名・コミット ID）"
+        type: string
+        required: true
+      publish:
+        description: "Release を作る（タグは v<表示の版数>）"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  SOURCE_REPOSITORY: yuazuma/claudecode-tauri-markdown-viewer
+
+jobs:
+  package:
+    name: 配布物（${{ matrix.label }}）
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            label: windows-x86_64
+            target: x86_64-pc-windows-msvc
+          - os: macos-latest
+            label: macos-aarch64
+            target: aarch64-apple-darwin
+          # **版を固定する。** latest のままだと、上がったときに新しい glibc で組まれ、古い環境で動かなくなる
+          - os: ubuntu-24.04
+            label: linux-x86_64
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    outputs:
+      # どの OS でも同じ値（一式に書き込まれた版数と、取り出したコミット）
+      version: ${{ steps.version.outputs.version }}
+      source: ${{ steps.version.outputs.source }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: in-house
+    steps:
+      # 1 つのジョブで組んで、包んで、まっさらな環境（docker）で入れて試すので、使わない道具を消して空きを広げる
+      - name: ランナーの空きを広げる（Linux）
+        if: runner.os == 'Linux'
+        working-directory: ${{ github.workspace }}
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
+      # 鍵の指紋だけを出す（鍵そのものは出さない）。ソースのリポジトリの Deploy keys の指紋と比べる
+      - name: ソースを取り出す鍵を確認する（指紋）
+        working-directory: ${{ github.workspace }}
+        env:
+          SOURCE_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
+        run: |
+          key="$RUNNER_TEMP/source-key"
+          printf '%s\n' "$SOURCE_KEY" > "$key"
+          chmod 600 "$key"
+          if grep -q $'\r' "$key"; then echo "鍵に CR（Windows の改行）が入っている"; fi
+          if ssh-keygen -y -f "$key" > "$key.pub" 2> /dev/null; then
+            ssh-keygen -lf "$key.pub"
+          else
+            echo "::error::Secrets の SOURCE_DEPLOY_KEY を鍵として読めない（未登録・形が壊れている・合言葉付き）"
+            rm -f "$key" "$key.pub"; exit 1
+          fi
+          rm -f "$key" "$key.pub"
+
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.SOURCE_REPOSITORY }}
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - name: 版数を決める
+        id: version
+        run: |
+          set -eu
+          version=$(sed -n '/pub const DISPLAY_VERSION/,/^};/s/^ *None => "\(.*\)",$/\1/p' core/src/lib.rs)
+          [ -n "$version" ] || { echo "core/src/lib.rs から表示の版数を取れない"; exit 1; }
+          echo "版数: $version（ソース $(git rev-parse --short HEAD)）"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "source=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Rust ツールチェーンを用意する
+        # 版数は in-house/rust-toolchain.toml に従う
+        run: |
+          rustup show
+          rustup target add ${{ matrix.target }}
+
+      - name: Linux のビルド依存を入れる
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libx11-dev libxkbcommon-dev pkg-config
+
+      - name: 同梱フォントを取得する
+        run: |
+          python tools/fetch-fonts.py
+          python tools/fetch-fonts.py --check
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: in-house -> target
+          key: ${{ matrix.target }}
+
+      # --- Windows（build-qmd.ps1 が組み、名前・版数・プロパティ・残してはいけない字を確かめ、インストーラを作る） ---
+      # build-qmd.ps1 は target/qmd に dist プロファイルで組むので、アイコンも同じ場所・組み方で作る（依存を 2 回組まない）
+      - name: アイコンを作る（Windows）
+        if: runner.os == 'Windows'
+        run: cargo run --profile dist --target-dir target/qmd --example make-icons
+
+      - name: Inno Setup を入れる
+        if: runner.os == 'Windows'
+        run: choco install innosetup -y --no-progress
+
+      - name: 組んでインストーラを作る（Windows）
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File packaging/windows/qmd/build-qmd.ps1 -Jobs 4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path dist-upload | Out-Null
+          Copy-Item dist/qmd/* dist-upload/
+          Get-ChildItem dist-upload
+
+      # 入れて・起動して・消せるかを確かめる。答えは .NET の Process で受け取る（GUI のアプリなので `& $exe --version` では空になる）
+      - name: 入れて消す煙試験（Windows）
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem dist-upload/*-setup.exe | Select-Object -First 1
+          Write-Host "試す: $($setup.Name)"
+          Start-Process -FilePath $setup.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait
+          $dir = "$env:LOCALAPPDATA\Programs\qmd"
+          function Get-Answer([string]$Path, [string]$Argument) {
+            $info = New-Object System.Diagnostics.ProcessStartInfo
+            $info.FileName = $Path
+            $info.Arguments = $Argument
+            $info.UseShellExecute = $false
+            $info.RedirectStandardOutput = $true
+            $info.CreateNoWindow = $true
+            $process = [System.Diagnostics.Process]::Start($info)
+            $out = $process.StandardOutput.ReadToEnd()
+            $process.WaitForExit()
+            if ($process.ExitCode -ne 0) { throw "$Path $Argument が終了コード $($process.ExitCode) で終わった" }
+            return $out.Trim()
+          }
+          $expected = "qmd $env:VERSION"
+          foreach ($name in @('qmd.exe', 'qmd.com')) {
+            $exe = Join-Path $dir $name
+            if (-not (Test-Path $exe)) { throw "入ったはずの $exe が無い" }
+            $answer = Get-Answer $exe '--version'
+            Write-Host "起動できた: $name → $answer"
+            if ($answer -ne $expected) { throw "版数が違う: [$answer]（期待: $expected）" }
+          }
+          $uninstall = Get-ChildItem "$dir\unins*.exe" | Select-Object -First 1
+          Start-Process -FilePath $uninstall.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait
+          # 消えるまで待つ（アンインストーラは自分を写してすぐ戻るので `-Wait` が効かない）
+          $first = Join-Path $dir 'qmd.exe'
+          $deadline = (Get-Date).AddSeconds(60)
+          while ((Test-Path $first) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
+          if (Test-Path $first) { throw "消したはずの $first が 60 秒たっても残っている" }
+          Write-Host "入れて・起動して・消せた"
+
+      # --- macOS・Linux ---
+      - name: アイコンを作る（macOS・Linux）
+        if: runner.os != 'Windows'
+        run: cargo run --profile dist --target ${{ matrix.target }} --example make-icons
+
+      - name: 組み立て（macOS・Linux）
+        if: runner.os != 'Windows'
+        run: cargo build --profile dist --target ${{ matrix.target }} --bin qmd
+
+      - name: 名前・版数・CPU の種類と、残してはいけない字を確認する（macOS・Linux）
+        if: runner.os != 'Windows'
+        run: |
+          set -eu
+          exe=target/${{ matrix.target }}/dist/qmd
+          file "$exe"
+          answer=$("$exe" --version)
+          echo "--version: $answer"
+          [ "$answer" = "qmd $VERSION" ] || { echo "版数が違う: $answer（期待: qmd $VERSION）"; exit 1; }
+          # 見つからないと grep は 1 で終わる（pipefail で止まらないよう || true）
+          hits=$({ grep -a -o -i mdview "$exe" || true; } | wc -l | tr -d ' ')
+          echo "元の名前: $hits か所"
+          [ "$hits" = "0" ] || { grep -a -o -i '.\{0,40\}mdview.\{0,40\}' "$exe" | head -5; exit 1; }
+          mkdir -p dist-upload
+          cp "$exe" "dist-upload/qmd-${VERSION}-${{ matrix.label }}"
+          chmod +x "dist-upload/qmd-${VERSION}-${{ matrix.label }}"
+
+      - name: deb と AppImage を組む
+        if: runner.os == 'Linux'
+        run: |
+          bash packaging/linux/build-deb.sh "target/${{ matrix.target }}/dist/qmd" dist-upload
+          bash packaging/linux/build-appimage.sh "target/${{ matrix.target }}/dist/qmd" dist-upload
+
+      - name: deb の煙試験
+        if: runner.os == 'Linux'
+        run: |
+          set -eu
+          package=$(ls dist-upload/*.deb)
+          echo "試す: $package"
+          # `dpkg -i` ではなく `apt-get install ./…`（受け取った側と同じ経路。依存を取りに行く）
+          sudo apt-get update >/dev/null
+          sudo apt-get install -y "./$package"
+          echo "依存: $(dpkg-deb -f "$package" Depends)"
+          answer=$(/usr/bin/qmd --version)
+          echo "起動できた: $answer"
+          [ "$answer" = "qmd $VERSION" ] || { echo "版数が違う: $answer"; exit 1; }
+          sudo apt-get install -y desktop-file-utils >/dev/null
+          desktop-file-validate /usr/share/applications/qmd.desktop
+          sudo dpkg -r qmd
+          test ! -e /usr/bin/qmd || { echo "消したはずの実行ファイルが残っている"; exit 1; }
+          echo "入れて・起動して・消せた"
+
+      # **まっさらな環境（Debian 13）に依存だけを入れ、窓を出して動き続けるかを見る。**
+      # 起動して 15 秒のうちに終われば（落ちれば）失敗。timeout が止めたとき（124）が成功。
+      # `--init` を外さない（外すと Xvfb の準備完了の合図が届かずに待ち続ける）
+      - name: まっさらな環境で deb を起動する
+        if: runner.os == 'Linux'
+        timeout-minutes: 10
+        run: |
+          set -eu
+          package=$(ls dist-upload/*.deb)
+          docker run --rm --init -v "$PWD:/w" -w /w -e PACKAGE="$package" \
+            debian:13-slim bash -euc '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update -qq
+              apt-get install -y -qq --no-install-recommends "./$PACKAGE" >/dev/null
+              bash packaging/linux/check-runtime-libs.sh
+              qmd --version
+              apt-get install -y -qq --no-install-recommends xvfb xauth >/dev/null
+              set +e
+              xvfb-run -a -s "-screen 0 1280x800x24" timeout 15 qmd
+              code=$?
+              set -e
+              [ "$code" = 124 ] || { echo "起動して 15 秒のうちに終わった（終了コード $code）"; exit 1; }
+              echo "窓を出して 15 秒動き続けた"'
+
+      - name: AppImage の煙試験
+        if: runner.os == 'Linux'
+        run: |
+          set -eu
+          package=$(ls dist-upload/*.AppImage)
+          echo "試す: $package"
+          # ランナーに FUSE が無いので展開して動かす
+          APPIMAGE_EXTRACT_AND_RUN=1 "$package" --version
+
+      - name: dmg を組む
+        if: runner.os == 'macOS'
+        run: bash packaging/macos/build-dmg.sh "target/${{ matrix.target }}/dist/qmd" dist-upload
+
+      - name: dmg の煙試験
+        if: runner.os == 'macOS'
+        run: |
+          set -eu
+          package=$(ls dist-upload/*.dmg)
+          echo "試す: $package"
+          mount=$(mktemp -d)
+          hdiutil attach "$package" -mountpoint "$mount" -nobrowse -quiet
+          app="$mount/qmd.app"
+          editor="$app/Contents/Helpers/qmd.app"
+          test -x "$app/Contents/MacOS/qmd" || { echo "起動用が無い"; exit 1; }
+          test -x "$editor/Contents/MacOS/qmd" || { echo "本体が無い"; exit 1; }
+          test -f "$app/Contents/Resources/qmd.icns" || { echo "アイコンが無い"; exit 1; }
+          plutil -lint "$app/Contents/Info.plist"
+          plutil -lint "$editor/Contents/Info.plist"
+          outer=$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")
+          inner=$(plutil -extract CFBundleIdentifier raw "$editor/Contents/Info.plist")
+          [ "$outer" != "$inner" ] || { echo "バンドル ID が同じ: $outer"; exit 1; }
+          "$editor/Contents/MacOS/qmd" --version
+          # 起動用が本体へ引数を渡せること
+          "$app/Contents/MacOS/qmd" --version | grep -q "^qmd " || { echo "起動用が本体へ引数を渡せない"; exit 1; }
+          hdiutil detach "$mount" -quiet
+          echo "開いて・起動できた"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: qmd-${{ matrix.label }}
+          path: in-house/dist-upload/
+          if-no-files-found: error
+
+  publish:
+    name: Release を作る
+    needs: package
+    if: inputs.publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.package.outputs.version }}
+      SOURCE: ${{ needs.package.outputs.source }}
+    steps:
+      - name: 同じタグの Release が無いことを確認する
+        run: |
+          tag="v$VERSION"
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "$tag の Release は既にある。版数を上げてから動かす"; exit 1
+          fi
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: qmd-*
+          path: downloaded
+
+      - name: 配布物をそろえて Release を作る
+        run: |
+          set -eu
+          tag="v$VERSION"
+          mkdir -p dist
+          # **同じ名前が 2 つあれば止める**（黙って上書きすると、配る物が欠ける）
+          find downloaded -type f | while read -r file; do
+            target="dist/$(basename "$file")"
+            [ ! -e "$target" ] || { echo "同じ名前の配布物が 2 つある：$(basename "$file")"; exit 1; }
+            cp "$file" "$target"
+          done
+          # 照合値は 1 つの一覧にまとめる（インストーラに添えて作られた .sha256 は除く）
+          rm -f dist/*.sha256
+          (cd dist && sha256sum * > SHA256SUMS.txt)
+          ls -l dist
+          {
+            echo "qmd ${VERSION}（ソースのコミット ${SOURCE}）"
+            echo
+            echo "- Windows（x86_64）：\`qmd-${VERSION}-windows-x86_64-setup.exe\`（インストーラ）"
+            echo "- macOS（Apple シリコン）：\`qmd-${VERSION}-macos-aarch64.dmg\`・実行ファイル単体"
+            echo "- Linux（x86_64）：\`.deb\`・\`.AppImage\`・実行ファイル単体"
+            echo "- 照合値：\`SHA256SUMS.txt\`"
+            echo
+            echo "実行ファイルには署名していません。初めて起こすときに OS が止めたら、次のように外してください。"
+            echo
+            echo "- Windows：SmartScreen の「Windows によって PC が保護されました」で「詳細情報」→「実行」"
+            echo "- macOS：\`xattr -dr com.apple.quarantine /Applications/qmd.app\`（または Finder で右クリック →「開く」）"
+            echo "- Linux：落とした実行ファイル・AppImage に \`chmod +x <ファイル>\`"
+          } > notes.md
+          # タグはこのリポジトリのこのワークフローのコミットに打つ（ソースはここに無い）
+          gh release create "$tag" dist/* -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "qmd ${tag}" --notes-file notes.md

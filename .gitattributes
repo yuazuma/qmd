@@ -1,0 +1,2 @@
+# 改行コードを core.autocrlf に左右させない（ワークフローとスクリプトは LF）
+* text=auto eol=lf

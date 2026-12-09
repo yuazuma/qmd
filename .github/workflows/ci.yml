@@ -1,0 +1,154 @@
+# CI（Lint・テスト・組み立て）。**手で動かす。** ソースはこのリポジトリに置かず、ソースのリポジトリの in-house/
+# （社内配布用の一式。名前と版数を書き込み済み）を読み取りだけの deploy key で取り出して組む。
+#
+#   |引数 target|動くもの                    |
+#   |-----------|----------------------------|
+#   |linux      |Linux だけ                  |
+#   |pc         |Windows・macOS・Linux       |
+#
+#   gh workflow run ci.yml -R yuazuma/qmd -f ref=<コミット> -f target=pc
+#
+# 書式（cargo fmt）は見ない。一式は書き出したもので、版数を書き込んだ build.rs の行だけ rustfmt の形と違う
+# （ソースの書式はソースのリポジトリの CI が見ている）
+name: CI
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "組むソースのリポジトリのコミット（ブランチ名・コミット ID）"
+        type: string
+        required: true
+      target:
+        description: "動かすもの（linux：Linux だけ、pc：3 OS）"
+        type: choice
+        options: [linux, pc]
+        default: linux
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.ref }}-${{ inputs.target }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  SOURCE_REPOSITORY: yuazuma/claudecode-tauri-markdown-viewer
+
+jobs:
+  check:
+    name: 検査
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.target == 'pc' && '["windows-latest", "macos-latest", "ubuntu-24.04"]' || '["ubuntu-24.04"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+        working-directory: in-house
+    steps:
+      # 鍵の指紋だけを出す（鍵そのものは出さない）。ソースのリポジトリの Deploy keys の指紋と比べる
+      - name: ソースを取り出す鍵を確認する（指紋）
+        working-directory: ${{ github.workspace }}
+        env:
+          SOURCE_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
+        run: |
+          key="$RUNNER_TEMP/source-key"
+          printf '%s\n' "$SOURCE_KEY" > "$key"
+          chmod 600 "$key"
+          if grep -q $'\r' "$key"; then echo "鍵に CR（Windows の改行）が入っている"; fi
+          if ssh-keygen -y -f "$key" > "$key.pub" 2> /dev/null; then
+            ssh-keygen -lf "$key.pub"
+          else
+            echo "::error::Secrets の SOURCE_DEPLOY_KEY を鍵として読めない（未登録・形が壊れている・合言葉付き）"
+            rm -f "$key" "$key.pub"; exit 1
+          fi
+          rm -f "$key" "$key.pub"
+
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.SOURCE_REPOSITORY }}
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - name: Rust ツールチェーンを用意する
+        # 版数は in-house/rust-toolchain.toml に従う
+        run: |
+          rustup show
+          rustup component add clippy
+
+      - name: Linux のビルド依存を入れる
+        if: runner.os == 'Linux'
+        # iced（wgpu / winit）が X11 と Wayland のヘッダを要求する
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libx11-dev libxkbcommon-dev pkg-config
+
+      # 同梱フォントは一式に入っていない。版を固定してあるので、鍵は取得スクリプト
+      - name: 同梱フォントのキャッシュ
+        id: fonts
+        uses: actions/cache@v6
+        with:
+          path: in-house/assets/fonts
+          key: fonts-${{ hashFiles('in-house/tools/fetch-fonts.py') }}
+
+      - name: 同梱フォントを取得する
+        if: steps.fonts.outputs.cache-hit != 'true'
+        run: python tools/fetch-fonts.py
+
+      - name: 同梱フォントを確認する
+        run: python tools/fetch-fonts.py --check
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: in-house -> target
+
+      - name: Lint
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: テスト
+        run: cargo test --workspace
+
+      - name: 組み立て（リリース）
+        run: cargo build --release --bin qmd --bin qmd-console
+
+      # 版数は一式に書き込まれた表示の版数（core/src/lib.rs の DISPLAY_VERSION の既定値）
+      - name: 名前・版数と、残してはいけない字を確認する
+        run: |
+          set -eu
+          version=$(sed -n '/pub const DISPLAY_VERSION/,/^};/s/^ *None => "\(.*\)",$/\1/p' core/src/lib.rs)
+          [ -n "$version" ] || { echo "core/src/lib.rs から表示の版数を取れない"; exit 1; }
+          exe=target/release/qmd
+          [ "$RUNNER_OS" = "Windows" ] && exe=target/release/qmd-console.exe
+          answer=$("$exe" --version)
+          echo "--version: $answer"
+          [ "$answer" = "qmd $version" ] || { echo "版数が違う: $answer（期待: qmd $version）"; exit 1; }
+          python=$(command -v python3 || command -v python)
+          for file in target/release/qmd target/release/qmd.exe target/release/qmd-console.exe; do
+            [ -f "$file" ] || continue
+            "$python" - "$file" <<'PY'
+          import sys
+          data = open(sys.argv[1], "rb").read().lower()
+          hits = data.count(b"mdview") + data.count("mdview".encode("utf-16-le"))
+          print(f"{sys.argv[1]}: 元の名前 {hits} か所")
+          sys.exit(1 if hits else 0)
+          PY
+          done
+
+      - name: 実行ファイルをまとめる
+        run: |
+          mkdir -p ../out
+          for file in target/release/qmd target/release/qmd.exe target/release/qmd-console.exe; do
+            [ -f "$file" ] && cp "$file" ../out/
+          done
+          ls -l ../out
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: qmd-${{ runner.os }}
+          path: out/
+          if-no-files-found: error
