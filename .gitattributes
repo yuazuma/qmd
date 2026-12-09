@@ -1,2 +1,5 @@
 # 改行コードを core.autocrlf に左右させない（ワークフローとスクリプトは LF）
 * text=auto eol=lf
+
+# PowerShell スクリプトは CRLF・UTF-8 の BOM 付き（5.1 は BOM が無いと別の文字コードとして読む）
+*.ps1 text eol=crlf

@@ -145,6 +145,82 @@ jobs:
         run: |
           pwsh -NoProfile -File packaging/windows/qmd/build-qmd.ps1 -Jobs 4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # **自己署名の証明書（CN=qmd）で署名する**（tools/new-signing-cert.ps1 が Secrets に登録したもの）。
+      #   1. qmd.exe・qmd-console.exe に署名する
+      #   2. build-qmd.ps1 -SkipBuild で、署名した実行ファイルからインストーラを作り直す（名前・版数・字の確認もやり直す）
+      #   3. インストーラに署名する（アンインストーラは Inno Setup が作るので署名しない）
+      #   4. ランナーに証明書を信頼させてから signtool verify /pa で確かめ、公開鍵の証明書（qmd-signing.cer）を配布物に添える
+      # 時刻印（RFC 3161）を付けるので、証明書の期限が切れた後も署名は有効なまま。
+      # **Secrets が無ければ署名せずに進める**（警告だけ出す。Release の説明文は署名の有無で変わる）
+      - name: 署名する（Windows）
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PFX_BASE64: ${{ secrets.WINDOWS_SIGNING_PFX_BASE64 }}
+          PFX_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PFX_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Cert: ドライブ（Import-Certificate の置き場）を用意する。ドライブの名前では自動で読み込まれない
+          Import-Module Microsoft.PowerShell.Security
+          New-Item -ItemType Directory -Force -Path dist-upload | Out-Null
+          if (-not $env:PFX_BASE64 -or -not $env:PFX_PASSWORD) {
+            Write-Host '::warning::署名の証明書（WINDOWS_SIGNING_PFX_BASE64・WINDOWS_SIGNING_PFX_PASSWORD）が無いので署名しない（tools/new-signing-cert.ps1 で登録する）'
+            exit 0
+          }
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
+            Sort-Object { [version]$_.Directory.Parent.Name } | Select-Object -Last 1
+          if (-not $signtool) { throw 'signtool.exe が見つからない' }
+          Write-Host "signtool: $($signtool.FullName)"
+          $pfx = Join-Path $env:RUNNER_TEMP 'qmd-signing.pfx'
+          [System.IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_BASE64))
+          try {
+            $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($pfx, $env:PFX_PASSWORD)
+            Write-Host "証明書: $($cert.Subject) / 拇印 $($cert.Thumbprint) / 期限 $($cert.NotAfter.ToString('yyyy-MM-dd'))"
+            if ($cert.NotAfter -lt (Get-Date)) { throw '証明書の期限が切れている（tools/new-signing-cert.ps1 -Force で作り直す）' }
+
+            function Sign([string[]]$Files) {
+              # 時刻印のサーバーが一時的に答えないことがあるので、3 回まで待ってやり直す
+              foreach ($attempt in 1..3) {
+                & $signtool.FullName sign /fd SHA256 /f $pfx /p $env:PFX_PASSWORD /d qmd `
+                  /tr http://timestamp.digicert.com /td SHA256 $Files
+                if ($LASTEXITCODE -eq 0) { return }
+                Write-Host "署名に失敗（$attempt / 3）。15 秒待ってやり直す"
+                Start-Sleep -Seconds 15
+              }
+              throw "署名できない: $Files"
+            }
+
+            Sign @('target/qmd/dist/qmd.exe', 'target/qmd/dist/qmd-console.exe')
+            pwsh -NoProfile -File packaging/windows/qmd/build-qmd.ps1 -SkipBuild
+            if ($LASTEXITCODE -ne 0) { throw "インストーラを作り直せない（終了コード $LASTEXITCODE）" }
+            $setup = Get-ChildItem dist/qmd/*-setup.exe | Select-Object -First 1
+            Sign @($setup.FullName)
+
+            # 照合値を作り直す（署名でインストーラの中身が変わった）
+            $hash = (Get-FileHash -Algorithm SHA256 $setup.FullName).Hash.ToLowerInvariant()
+            [System.IO.File]::WriteAllText("$($setup.FullName).sha256", "$hash  $($setup.Name)`n", (New-Object System.Text.UTF8Encoding($false)))
+
+            # 公開鍵の証明書を添え、ランナーに信頼させて確かめる（配る先の PC で入れるのと同じ置き場）
+            $cer = Join-Path (Resolve-Path dist-upload) 'qmd-signing.cer'
+            [System.IO.File]::WriteAllBytes($cer, $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert))
+            Import-Certificate -FilePath $cer -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
+            Import-Certificate -FilePath $cer -CertStoreLocation Cert:\LocalMachine\TrustedPublisher | Out-Null
+            foreach ($file in @('target/qmd/dist/qmd.exe', 'target/qmd/dist/qmd-console.exe', $setup.FullName)) {
+              & $signtool.FullName verify /pa /tw $file | Out-Null
+              if ($LASTEXITCODE -ne 0) { & $signtool.FullName verify /pa /v $file; throw "署名を確かめられない: $file" }
+              $signature = Get-AuthenticodeSignature $file
+              Write-Host "署名済み: $(Split-Path $file -Leaf) → $($signature.Status) / $($signature.SignerCertificate.Subject) / 時刻印 $($signature.TimeStamperCertificate.Subject)"
+              if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne $cert.Thumbprint) { throw "署名が有効でない: $file" }
+            }
+          } finally {
+            Remove-Item $pfx -ErrorAction SilentlyContinue
+          }
+
+      - name: 配布物を集める（Windows）
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
           New-Item -ItemType Directory -Force -Path dist-upload | Out-Null
           Copy-Item dist/qmd/* dist-upload/
           Get-ChildItem dist-upload
@@ -353,9 +429,24 @@ jobs:
             echo "- Linux（x86_64）：\`.deb\`・\`.AppImage\`・実行ファイル単体"
             echo "- 照合値：\`SHA256SUMS.txt\`"
             echo
-            echo "実行ファイルには署名していません。初めて起こすときに OS が止めたら、次のように外してください。"
-            echo
-            echo "- Windows：SmartScreen の「Windows によって PC が保護されました」で「詳細情報」→「実行」"
+            if [ -f dist/qmd-signing.cer ]; then
+              echo "Windows のインストーラと実行ファイルは、自己署名の証明書（CN=qmd。\`qmd-signing.cer\`）で署名しています。"
+              echo "PC に証明書を入れると、署名が有効と認められ、発行元が qmd と表示されます（管理者の PowerShell）。"
+              echo
+              echo '```powershell'
+              echo 'Import-Certificate -FilePath .\qmd-signing.cer -CertStoreLocation Cert:\LocalMachine\Root'
+              echo 'Import-Certificate -FilePath .\qmd-signing.cer -CertStoreLocation Cert:\LocalMachine\TrustedPublisher'
+              echo '```'
+              echo
+              echo "証明書を入れても、ダウンロードしたファイルには SmartScreen の警告が出ることがあります（評判で判断するため）。そのときは「詳細情報」→「実行」で進めてください。"
+              echo
+              echo "macOS・Linux の実行ファイルには署名していません。初めて起こすときに OS が止めたら、次のように外してください。"
+              echo
+            else
+              echo "実行ファイルには署名していません。初めて起こすときに OS が止めたら、次のように外してください。"
+              echo
+              echo "- Windows：SmartScreen の「Windows によって PC が保護されました」で「詳細情報」→「実行」"
+            fi
             echo "- macOS：\`xattr -dr com.apple.quarantine /Applications/qmd.app\`（または Finder で右クリック →「開く」）"
             echo "- Linux：落とした実行ファイル・AppImage に \`chmod +x <ファイル>\`"
           } > notes.md

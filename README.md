@@ -41,3 +41,13 @@ gh workflow run release.yml -R <このリポジトリ> -f ref=<ソースのコ�
 4. 手元の `qmd-source-key`・`qmd-source-key.pub` を消す
 
 鍵が合っているかは、各ジョブの最初の段（「ソースを取り出す鍵を確認する」）が出す指紋を、Deploy keys の指紋と比べて確認できます。
+
+### Windows の署名の証明書
+
+Windows の実行ファイルとインストーラには、自己署名の証明書（CN=qmd）で署名します。証明書は手元で作り、Secrets（`WINDOWS_SIGNING_PFX_BASE64`・`WINDOWS_SIGNING_PFX_PASSWORD`）に登録します。**登録済みなら何もしません**（作り直すときは `-Force`）。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\new-signing-cert.ps1
+```
+
+秘密鍵は手元に残りません。公開鍵の証明書（`qmd-signing.cer`）は release.yml が Release に添えます。Secrets が無いときは、署名せずに組みます（警告が出ます）。
