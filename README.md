@@ -10,7 +10,7 @@ qmd の組み立て（GitHub Actions）と、配布物の置き場です。
 |ワークフロー|中身|
 |---|---|
 |`ci.yml`|Lint・テスト・組み立て。実行ファイルを成果物に残す（`target`: `linux` は Linux だけ、`pc` は 3 OS）|
-|`release.yml`|3 OS の配布物を組み、入れて起動できるかを確かめて成果物に残す。`publish` を true にしたときだけ Release を作る|
+|`release.yml`|3 OS とモバイル（Android・iOS）の配布物を組み、入れて起動できるかを確かめて成果物に残す。`publish` を true にしたときだけ Release を作る|
 
 動かし方:
 
@@ -28,6 +28,8 @@ gh workflow run release.yml -R <このリポジトリ> -f ref=<ソースのコ�
 |Windows（x86_64）|`qmd-<版数>-windows-x86_64-setup.exe`（インストーラ）|
 |macOS（Apple シリコン）|`qmd-<版数>-macos-aarch64.dmg`・`qmd-<版数>-macos-aarch64`（実行ファイル単体）|
 |Linux（x86_64）|`qmd-<版数>-linux-x86_64.deb`・`qmd-<版数>-linux-x86_64.AppImage`・`qmd-<版数>-linux-x86_64`（実行ファイル単体）|
+|Android（arm64-v8a・x86_64）|`qmd-<版数>-android.apk`（qmd 用の鍵で署名。識別子 jp.qmd.mobile）|
+|iOS|`qmd-<版数>-ios-unsigned.ipa`（ad-hoc 署名だけ。入れる人が Apple ID で署名し直す）・`qmd-<版数>-ios-simulator.zip`|
 
 照合値は `SHA256SUMS.txt` にあります。Release のタグは `v<版数>`（例 `v0.3.5.1-q`）で、ソースのリポジトリのコミットではなく、このリポジトリのコミットに付けます。
 
@@ -51,3 +53,13 @@ powershell -ExecutionPolicy Bypass -File tools\new-signing-cert.ps1
 ```
 
 秘密鍵は手元に残りません。公開鍵の証明書（`qmd-signing.cer`）は release.yml が Release に添えます。Secrets が無いときは、署名せずに組みます（警告が出ます）。
+
+### Android の署名の鍵
+
+Android の APK には qmd 用の鍵（CN=qmd）で署名します。鍵は手元で作り、Secrets（`ANDROID_KEYSTORE_BASE64`・`ANDROID_KEYSTORE_PASSWORD`・`ANDROID_KEY_ALIAS`・`ANDROID_KEY_PASSWORD`）に登録します。**登録済みなら何もしません。** keytool（JDK）が要ります。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\new-android-keystore.ps1
+```
+
+**Android は、前の版と同じ鍵で署名した APK しか上書きで入れられません。** `-Force` で作り直すと、入れている人はアンインストールしてから入れ直すことになります。Secrets は読み出せないので、鍵の写しを持っておくときは `-BackupTo <フォルダ>` を付けて作ります。Secrets が無いときは、APK を配布物に入れません（警告が出ます）。

@@ -7,6 +7,8 @@
 #   Windows x86_64:        Inno Setup のインストーラ（packaging/windows/qmd/build-qmd.ps1）
 #   macOS aarch64:         .dmg（packaging/macos/build-dmg.sh）と実行ファイル単体
 #   Linux x86_64:          .deb・AppImage（packaging/linux/）と実行ファイル単体
+#   Android:               署名した APK（mobile/。arm64-v8a・x86_64）
+#   iOS:                   ad-hoc 署名の .ipa とシミュレーター向けの .app の zip
 #
 # 版数は一式に書き込まれた表示の版数（core/src/lib.rs の DISPLAY_VERSION の既定値。例 0.3.5.1-q）。
 # Release のタグは v<版数>。同じタグの Release があれば作らない。タグはこのリポジトリのコミットに打つ
@@ -382,9 +384,228 @@ jobs:
           path: in-house/dist-upload/
           if-no-files-found: error
 
+  # **モバイル版**（in-house/mobile。Dioxus。識別子 jp.qmd.mobile）。
+  #   Android: 2 つの ABI（arm64-v8a・x86_64）を 1 つに入れた release の APK を、Secrets の鍵（tools/new-android-keystore.ps1）で署名する。
+  #            32 ビットは組めない（Kotlin を呼ぶ橋 manganis 0.7.10 が 64 ビットだけ）
+  #   iOS:     実機向けは ad-hoc 署名だけの .ipa（入れる人が無料の Apple ID で署名し直す）。シミュレーター向けは .app の zip
+  # **dx には --target を必ず渡す**（渡さないとランナーの x86_64 で組み、ARM の実機に入らない）
+  mobile:
+    name: モバイル（${{ matrix.label }}）
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: android
+            targets: aarch64-linux-android x86_64-linux-android
+          - os: macos-latest
+            label: ios
+            targets: aarch64-apple-ios-sim aarch64-apple-ios
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    env:
+      DIOXUS_CLI_VERSION: "0.7.10"
+    defaults:
+      run:
+        shell: bash
+        working-directory: in-house/mobile
+    steps:
+      - name: ソースを取り出す鍵を確認する（指紋）
+        working-directory: ${{ github.workspace }}
+        env:
+          SOURCE_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
+        run: |
+          key="$RUNNER_TEMP/source-key"
+          printf '%s\n' "$SOURCE_KEY" > "$key"
+          chmod 600 "$key"
+          if ssh-keygen -y -f "$key" > "$key.pub" 2> /dev/null; then
+            ssh-keygen -lf "$key.pub"
+          else
+            echo "::error::Secrets の SOURCE_DEPLOY_KEY を鍵として読めない（未登録・形が壊れている・合言葉付き）"
+            rm -f "$key" "$key.pub"; exit 1
+          fi
+          rm -f "$key" "$key.pub"
+
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.SOURCE_REPOSITORY }}
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - name: 版数を決める
+        run: |
+          set -eu
+          version=$(sed -n '/pub const DISPLAY_VERSION/,/^};/s/^ *None => "\(.*\)",$/\1/p' ../core/src/lib.rs)
+          [ -n "$version" ] || { echo "core/src/lib.rs から表示の版数を取れない"; exit 1; }
+          echo "版数: $version"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Rust と対象を入れる
+        # 版数は in-house/rust-toolchain.toml に従う
+        run: |
+          rustup show
+          rustup component add clippy
+          rustup target add ${{ matrix.targets }}
+
+      - name: NDK の場所を決める（Android）
+        if: matrix.label == 'android'
+        # ランナーに入っている NDK を使う。C の部品を NDK の clang で組む（26 は Dioxus.toml の min_sdk）
+        run: |
+          ndk="$ANDROID_NDK_LATEST_HOME"
+          bin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          {
+            echo "NDK_HOME=$ndk"
+            echo "ANDROID_NDK_HOME=$ndk"
+            echo "JAVA_HOME=$JAVA_HOME_17_X64"
+            for t in ${{ matrix.targets }}; do
+              lower=$(echo "$t" | tr '-' '_')
+              upper=$(echo "$lower" | tr '[:lower:]' '[:upper:]')
+              echo "CC_${lower}=$bin/${t}26-clang"
+              echo "AR_${lower}=$bin/llvm-ar"
+              echo "CARGO_TARGET_${upper}_LINKER=$bin/${t}26-clang"
+            done
+          } >> "$GITHUB_ENV"
+
+      # 置き場は今いるフォルダからの相対（assets/fonts）なので、一式の根で動かす
+      - name: 同梱フォントを取得する
+        working-directory: in-house
+        run: |
+          python3 tools/fetch-fonts.py
+          python3 tools/fetch-fonts.py --check
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: in-house/mobile -> target
+          key: mobile-${{ matrix.label }}
+
+      # 画面に依存しない所の Lint と試験は、ランナーの上で流す（Android のジョブだけ）
+      - name: Lint・試験（Android のジョブだけ）
+        if: matrix.label == 'android'
+        run: |
+          cargo clippy --no-default-features --all-targets -- -D warnings
+          cargo test --no-default-features
+
+      # **トークンを渡し、向け先を決め、ほかの取得先へ逃げない**（トークンが無いと GitHub の API が 403 を返し、
+      # binstall が別の取得先から x86_64 の macOS 版を拾い、Apple シリコンのランナーで起動できずに落ちる）
+      - name: Dioxus の CLI を入れる
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          case "$RUNNER_OS" in
+            macOS) host=aarch64-apple-darwin ;;
+            Linux) host=x86_64-unknown-linux-gnu ;;
+            *) echo "想定していない OS: $RUNNER_OS"; exit 1 ;;
+          esac
+          curl -L --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash
+          cargo binstall -y --force --targets "$host" --disable-strategies quick-install,compile \
+            "dioxus-cli@$DIOXUS_CLI_VERSION"
+          file "$(command -v dx)"
+          dx --version
+
+      # dx は 1 回に 1 つの ABI しか組まない。ABI ごとに組み（前の APK を拾わないよう組む前に消す）、最後に dx が作った
+      # Gradle の作業場で assembleRelease を走らせて、両方の ABI が入った署名なしの release の APK を作る
+      # （dx は Dioxus.toml に署名の設定が無いと debug で組み、debuggable の APK になる。鍵を dx の設定に書かない）
+      - name: APK を組む（Android）
+        if: matrix.label == 'android'
+        run: |
+          set -eu
+          mkdir -p out
+          for t in ${{ matrix.targets }}; do
+            echo "::group::$t"
+            find target -name '*.apk' -delete 2>/dev/null || true
+            dx bundle --platform android --target "$t" --release --no-default-features --features mobile
+            echo "::endgroup::"
+          done
+          gradlew=$(find target/dx -name gradlew -path '*android*' | head -1)
+          test -n "$gradlew" || { echo "dx の Gradle の作業場が見つからない"; exit 1; }
+          root=$(dirname "$gradlew")
+          (cd "$root" && chmod +x gradlew && ./gradlew --no-daemon assembleRelease)
+          release=$(find "$root" -path '*outputs/apk/release*' -name '*.apk' | head -1)
+          test -n "$release" || { echo "release の APK が見つからない"; find "$root" -name '*.apk'; exit 1; }
+          cp "$release" out/unsigned.apk
+          tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          # 2 つの ABI がそろっていること・デバッグ用の組み立てでないこと・識別子が qmd のものであること
+          for abi in arm64-v8a x86_64; do
+            unzip -l out/unsigned.apk | grep -q " lib/${abi}/[^/]*\.so$" || { echo "APK に lib/${abi} が無い"; exit 1; }
+          done
+          badging=$("$tools/aapt2" dump badging out/unsigned.apk)
+          echo "$badging" | head -3
+          if echo "$badging" | grep -q "application-debuggable"; then echo "APK がデバッグ用の組み立てになっている"; exit 1; fi
+          echo "$badging" | grep -q "package: name='jp.qmd.mobile'" || { echo "識別子が jp.qmd.mobile でない"; exit 1; }
+          # 「このアプリで開く」の受け口が入っていること
+          "$tools/aapt2" dump xmltree out/unsigned.apk --file AndroidManifest.xml | grep -q 'android.intent.action.VIEW' \
+            || { echo "受け口（VIEW）が無い"; exit 1; }
+
+      # **zipalign してから署名する**（整列の前に署名すると壊れる）。Secrets が無ければ署名せず、配布物にも入れない
+      - name: APK に署名する（Android）
+        if: matrix.label == 'android'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -eu
+          if [ -z "${KEYSTORE_BASE64:-}" ]; then
+            echo "::warning::署名の鍵（ANDROID_KEYSTORE_*）が無いので署名しない。APK は配布物に入れない（tools/new-android-keystore.ps1 で登録する）"
+            exit 0
+          fi
+          tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.p12"
+          mkdir -p dist-mobile
+          "$tools/zipalign" -f -p 4 out/unsigned.apk out/aligned.apk
+          "$tools/apksigner" sign --ks "$RUNNER_TEMP/release.p12" --ks-type PKCS12 \
+            --ks-pass env:KEYSTORE_PASSWORD --ks-key-alias "$KEY_ALIAS" --key-pass env:KEY_PASSWORD \
+            --out "dist-mobile/qmd-${VERSION}-android.apk" out/aligned.apk
+          rm -f "$RUNNER_TEMP/release.p12" "dist-mobile/qmd-${VERSION}-android.apk.idsig"
+          "$tools/apksigner" verify --print-certs "dist-mobile/qmd-${VERSION}-android.apk"
+          ls -l dist-mobile
+
+      # シミュレーター向けと実機向けを順に組む。実機向けは arm64 の Mach-O であること
+      - name: .app を組んで .ipa にする（iOS）
+        if: matrix.label == 'ios'
+        run: |
+          set -eu
+          for t in ${{ matrix.targets }}; do
+            echo "::group::$t"
+            find target -name '*.app' -type d -prune -exec rm -rf {} + 2>/dev/null || true
+            dx build --platform ios --target "$t" --release --no-default-features --features mobile
+            app=$(find target -name '*.app' -type d -prune | head -1)
+            test -n "$app" || { echo "$t の .app が見つからない"; exit 1; }
+            mkdir -p "out/ios/$t"
+            ditto "$app" "out/ios/$t/qmd.app"
+            plist="out/ios/$t/qmd.app/Info.plist"
+            file "out/ios/$t/qmd.app/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$plist")"
+            id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")
+            echo "識別子: $id"
+            [ "$id" = "jp.qmd.mobile" ] || { echo "識別子が jp.qmd.mobile でない"; exit 1; }
+            echo "::endgroup::"
+          done
+          mkdir -p dist-mobile
+          ditto -c -k --keepParent out/ios/aarch64-apple-ios-sim/qmd.app "dist-mobile/qmd-${VERSION}-ios-simulator.zip"
+          rm -rf out/ipa && mkdir -p out/ipa/Payload
+          ditto out/ios/aarch64-apple-ios/qmd.app out/ipa/Payload/qmd.app
+          app=out/ipa/Payload/qmd.app
+          # **ad-hoc 署名を付けておく**（署名の欄が無いと、署名し直す道具が置き換える相手が無い）。中から先に付ける
+          find "$app" -depth \( -name '*.dylib' -o -name '*.framework' -o -name '*.appex' \) -print0 |
+            while IFS= read -r -d '' part; do
+              codesign --force --sign - --timestamp=none "$part"
+            done
+          codesign --force --sign - --timestamp=none "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          (cd out/ipa && ditto -c -k --sequesterRsrc --keepParent Payload "../../dist-mobile/qmd-${VERSION}-ios-unsigned.ipa")
+          ls -l dist-mobile
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: qmd-${{ matrix.label }}
+          path: in-house/mobile/dist-mobile/
+          if-no-files-found: ${{ matrix.label == 'ios' && 'error' || 'warn' }}
+
   publish:
     name: Release を作る
-    needs: package
+    needs: [package, mobile]
     if: inputs.publish
     runs-on: ubuntu-latest
     permissions:
@@ -427,6 +648,10 @@ jobs:
             echo "- Windows（x86_64）：\`qmd-${VERSION}-windows-x86_64-setup.exe\`（インストーラ）"
             echo "- macOS（Apple シリコン）：\`qmd-${VERSION}-macos-aarch64.dmg\`・実行ファイル単体"
             echo "- Linux（x86_64）：\`.deb\`・\`.AppImage\`・実行ファイル単体"
+            if [ -f "dist/qmd-${VERSION}-android.apk" ]; then
+              echo "- Android：\`qmd-${VERSION}-android.apk\`（arm64-v8a・x86_64。qmd 用の鍵で署名）"
+            fi
+            echo "- iOS：\`qmd-${VERSION}-ios-unsigned.ipa\` は ad-hoc 署名だけ。入れる人が無料の Apple ID で署名し直して入れる（Sideloadly・AltStore など）。\`-ios-simulator.zip\` はシミュレーター向け"
             echo "- 照合値：\`SHA256SUMS.txt\`"
             echo
             if [ -f dist/qmd-signing.cer ]; then
