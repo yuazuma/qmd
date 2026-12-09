@@ -126,7 +126,7 @@ jobs:
           [ "$RUNNER_OS" = "Windows" ] && exe=target/release/qmd-console.exe
           answer=$("$exe" --version)
           echo "--version: $answer"
-          [ "$answer" = "qmd $version" ] || { echo "版数が違う: $answer（期待: qmd $version）"; exit 1; }
+          [ "$answer" = "qmd $version" ] || { echo "版数が違う: ${answer}（期待: qmd ${version}）"; exit 1; }
           python=$(command -v python3 || command -v python)
           for file in target/release/qmd target/release/qmd.exe target/release/qmd-console.exe; do
             [ -f "$file" ] || continue

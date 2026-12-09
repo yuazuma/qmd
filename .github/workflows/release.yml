@@ -104,7 +104,7 @@ jobs:
           set -eu
           version=$(sed -n '/pub const DISPLAY_VERSION/,/^};/s/^ *None => "\(.*\)",$/\1/p' core/src/lib.rs)
           [ -n "$version" ] || { echo "core/src/lib.rs から表示の版数を取れない"; exit 1; }
-          echo "版数: $version（ソース $(git rev-parse --short HEAD)）"
+          echo "版数: ${version}（ソース $(git rev-parse --short HEAD)）"
           echo "VERSION=$version" >> "$GITHUB_ENV"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "source=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
@@ -283,7 +283,7 @@ jobs:
           file "$exe"
           answer=$("$exe" --version)
           echo "--version: $answer"
-          [ "$answer" = "qmd $VERSION" ] || { echo "版数が違う: $answer（期待: qmd $VERSION）"; exit 1; }
+          [ "$answer" = "qmd $VERSION" ] || { echo "版数が違う: ${answer}（期待: qmd ${VERSION}）"; exit 1; }
           # 見つからないと grep は 1 で終わる（pipefail で止まらないよう || true）
           hits=$({ grep -a -o -i mdview "$exe" || true; } | wc -l | tr -d ' ')
           echo "元の名前: $hits か所"
@@ -338,7 +338,7 @@ jobs:
               xvfb-run -a -s "-screen 0 1280x800x24" timeout 15 qmd
               code=$?
               set -e
-              [ "$code" = 124 ] || { echo "起動して 15 秒のうちに終わった（終了コード $code）"; exit 1; }
+              [ "$code" = 124 ] || { echo "起動して 15 秒のうちに終わった（終了コード ${code}）"; exit 1; }
               echo "窓を出して 15 秒動き続けた"'
 
       - name: AppImage の煙試験
