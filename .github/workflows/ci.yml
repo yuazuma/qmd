@@ -1,4 +1,4 @@
-# CI（Lint・テスト・組み立て）。**手で動かす。** ソースはこのリポジトリに置かず、ソースのリポジトリの in-house/
+# CI（書式・Lint・テスト・著作権表示の一覧・組み立て・GUI 試験）。**手で動かす。** ソースはこのリポジトリに置かず、ソースのリポジトリの in-house/
 # （社内配布用の一式。名前と版数を書き込み済み）を読み取りだけの deploy key で取り出して組む。
 #
 #   |引数 target|動くもの                    |
@@ -8,8 +8,9 @@
 #
 #   gh workflow run ci.yml -R yuazuma/qmd -f ref=<コミット> -f target=pc
 #
-# 書式（cargo fmt）は見ない。一式は書き出したもので、版数を書き込んだ build.rs の行だけ rustfmt の形と違う
-# （ソースの書式はソースのリポジトリの CI が見ている）
+# **ソースのリポジトリの CI が見ていた検査も、ここで見る**（2026-12-15。ソースのリポジトリの CI は push・PR では
+# 動かさなくなった）。書式・著作権表示の一覧・macOS の起動用の型検査・GUI 試験（tools/automation/spec_test.py）。
+# 一式は書き出すときに rustfmt をかけてあるので、書式もそのまま見られる
 name: CI
 
 on:
@@ -35,6 +36,8 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   SOURCE_REPOSITORY: yuazuma/claudecode-tauri-markdown-viewer
+  # Python の入出力を UTF-8 にする（Windows のランナーは cp1252 で、日本語を出すと落ちる）
+  PYTHONUTF8: "1"
 
 jobs:
   check:
@@ -75,11 +78,19 @@ jobs:
           ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
           persist-credentials: false
 
+      # GUI 試験は「CI で単体試験・Swift の型検査を回しているか」を CI の定義から確かめる。
+      # 定義はこのリポジトリにあるので、.github/workflows だけを別の場所に取り出して渡す（SPEC_TEST_CI_WORKFLOW）
+      - uses: actions/checkout@v7
+        with:
+          path: ci-definition
+          sparse-checkout: .github/workflows
+          persist-credentials: false
+
       - name: Rust ツールチェーンを用意する
         # 版数は in-house/rust-toolchain.toml に従う
         run: |
           rustup show
-          rustup component add clippy
+          rustup component add clippy rustfmt
 
       - name: Linux のビルド依存を入れる
         if: runner.os == 'Linux'
@@ -107,11 +118,25 @@ jobs:
         with:
           workspaces: in-house -> target
 
+      - name: 書式
+        run: cargo fmt --all --check
+
       - name: Lint
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: テスト
         run: cargo test --workspace
+
+      # **依存の著作権表示の一覧が最新か**。実行ファイルに埋めて About で見せる一覧で、依存を変えたのに
+      # 作り直し忘れると古い一覧のまま配ってしまう。Linux だけで見る（OS を問わず同じ一覧）
+      - name: 著作権表示の一覧が最新か
+        if: runner.os == 'Linux'
+        run: python3 tools/build-licenses.py --check
+
+      # Finder から開いたファイルを受け取る小さなアプリ。**Swift は macOS でしか試せない**ので、ここで書き損じを拾う
+      - name: macOS の起動用を型検査する
+        if: runner.os == 'macOS'
+        run: swiftc -typecheck packaging/macos/launcher/main.swift
 
       - name: 組み立て（リリース）
         run: cargo build --release --bin qmd --bin qmd-console
@@ -128,8 +153,11 @@ jobs:
           echo "--version: $answer"
           [ "$answer" = "qmd $version" ] || { echo "版数が違う: ${answer}（期待: qmd ${version}）"; exit 1; }
           python=$(command -v python3 || command -v python)
-          for file in target/release/qmd target/release/qmd.exe target/release/qmd-console.exe; do
-            [ -f "$file" ] || continue
+          # **OS ごとに名前を分ける。** Windows の bash の `[ -f target/release/qmd ]` は qmd.exe があると真になる
+          # （.exe を補って探す）が、Python は .exe の無い名前を開けずに落ちる
+          files="target/release/qmd"
+          [ "$RUNNER_OS" = "Windows" ] && files="target/release/qmd.exe target/release/qmd-console.exe"
+          for file in $files; do
             "$python" - "$file" <<'PY'
           import sys
           data = open(sys.argv[1], "rb").read().lower()
@@ -139,11 +167,42 @@ jobs:
           PY
           done
 
+      # --- GUI 試験 ---
+      #
+      # 試験用の操作口（`--automation`）で、要件の項目を 1 つずつ確かめる。**窓が要る**ので、Linux は仮想の画面
+      # （Xvfb）で動かす。winit は X11 で動くとき libxkbcommon-x11 を実行時に読み込む（無いと起動直後に落ちる）。
+      # Windows でしか確かめられない項目（最前面・作業領域）は、他の OS では「未確認」と出る
+      - name: Linux の仮想の画面を用意する
+        if: runner.os == 'Linux'
+        run: sudo apt-get install -y xvfb libxkbcommon-x11-0
+
+      - name: GUI 試験（要件の確認）
+        env:
+          SPEC_TEST_CI_WORKFLOW: ${{ github.workspace }}/ci-definition/.github/workflows/ci.yml
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            xvfb-run -a -s "-screen 0 1920x1080x24" python3 tools/automation/spec_test.py --exe target/release/qmd --shots gui-shots
+          elif [ "$RUNNER_OS" = "Windows" ]; then
+            python tools/automation/spec_test.py --exe target/release/qmd.exe --shots gui-shots
+          else
+            python3 tools/automation/spec_test.py --exe target/release/qmd --shots gui-shots
+          fi
+
+      - name: GUI 試験の画面写真を残す
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: gui-shots-${{ runner.os }}
+          path: in-house/gui-shots/
+          if-no-files-found: ignore
+
       - name: 実行ファイルをまとめる
         run: |
           mkdir -p ../out
-          for file in target/release/qmd target/release/qmd.exe target/release/qmd-console.exe; do
-            [ -f "$file" ] && cp "$file" ../out/
+          files="target/release/qmd"
+          [ "$RUNNER_OS" = "Windows" ] && files="target/release/qmd.exe target/release/qmd-console.exe"
+          for file in $files; do
+            cp "$file" ../out/
           done
           ls -l ../out
 
