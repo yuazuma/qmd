@@ -151,8 +151,11 @@ jobs:
           echo "--version: $answer"
           [ "$answer" = "qmd $version" ] || { echo "版数が違う: ${answer}（期待: qmd ${version}）"; exit 1; }
           python=$(command -v python3 || command -v python)
-          for file in target/release/qmd target/release/qmd.exe target/release/qmd-console.exe; do
-            [ -f "$file" ] || continue
+          # **OS ごとに名前を分ける。** Windows の bash の `[ -f target/release/qmd ]` は qmd.exe があると真になる
+          # （.exe を補って探す）が、Python は .exe の無い名前を開けずに落ちる
+          files="target/release/qmd"
+          [ "$RUNNER_OS" = "Windows" ] && files="target/release/qmd.exe target/release/qmd-console.exe"
+          for file in $files; do
             "$python" - "$file" <<'PY'
           import sys
           data = open(sys.argv[1], "rb").read().lower()
@@ -194,8 +197,10 @@ jobs:
       - name: 実行ファイルをまとめる
         run: |
           mkdir -p ../out
-          for file in target/release/qmd target/release/qmd.exe target/release/qmd-console.exe; do
-            [ -f "$file" ] && cp "$file" ../out/
+          files="target/release/qmd"
+          [ "$RUNNER_OS" = "Windows" ] && files="target/release/qmd.exe target/release/qmd-console.exe"
+          for file in $files; do
+            cp "$file" ../out/
           done
           ls -l ../out
 
